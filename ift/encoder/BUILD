@@ -559,6 +559,8 @@ cc_test(
         "//ift/freq:mock_probability_calculator",
         "//ift/proto",
         "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/status:statusor",
+        "@abseil-cpp//absl/types:span",
         "@googletest//:gtest",
         "@googletest//:gtest_main",
     ],

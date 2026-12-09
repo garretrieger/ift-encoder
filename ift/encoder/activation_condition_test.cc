@@ -8,6 +8,8 @@
 #include <vector>
 
 #include "absl/status/status.h"
+#include "absl/status/statusor.h"
+#include "absl/types/span.h"
 #include "gtest/gtest.h"
 #include "ift/common/int_set.h"
 #include "ift/encoder/segment.h"
@@ -1371,6 +1373,45 @@ TEST(ActivationConditionTest, ReplaceSegments_IncrementalSimplifyEquivalence) {
       ASSERT_EQ(actual.Hash(), expected.Hash());
     }
   }
+}
+
+TEST(ActivationConditionTest,
+     ProbabilityAndMergedProbabilityDelegateToClauseCalculator) {
+  class RecordingClauseCalculator final
+      : public freq::SegmentProbabilityCalculator {
+   public:
+    ProbabilityBound ComputeProbability(segment_index_t) const override {
+      return ProbabilityBound(0.5, 0.5);
+    }
+    ProbabilityBound ComputeMergedProbability(const SegmentSet&) const override {
+      return ProbabilityBound(0.7, 0.7);
+    }
+    ProbabilityBound ComputeConjunctiveProbability(
+        const std::vector<ProbabilityBound>&) const override {
+      return ProbabilityBound(0.1, 0.1);
+    }
+    absl::StatusOr<ProbabilityBound> ComputeConjunctiveClauseProbability(
+        absl::Span<const SegmentSet> clauses) const override {
+      last_clauses.assign(clauses.begin(), clauses.end());
+      return ProbabilityBound(0.42, 0.84);
+    }
+
+    mutable std::vector<SegmentSet> last_clauses;
+  };
+
+  RecordingClauseCalculator calc;
+  auto cond = ActivationCondition::composite_condition({{0, 2}, {1, 2}}, 1);
+  auto prob_bound = cond.ProbabilityBound(calc);
+  ASSERT_TRUE(prob_bound.ok()) << prob_bound.status();
+  EXPECT_EQ(*prob_bound, (ProbabilityBound{0.42, 0.84}));
+  EXPECT_EQ(calc.last_clauses, (std::vector<SegmentSet>{{0, 2}, {1, 2}}));
+
+  // Merging segment 2 into {3, 4} replaces 2 with {3, 4} in each clause.
+  auto merged_bound = cond.MergedProbabilityBound(2, SegmentSet{3, 4}, calc);
+  ASSERT_TRUE(merged_bound.ok()) << merged_bound.status();
+  EXPECT_EQ(*merged_bound, (ProbabilityBound{0.42, 0.84}));
+  EXPECT_EQ(calc.last_clauses,
+            (std::vector<SegmentSet>{{0, 3, 4}, {1, 3, 4}}));
 }
 
 }  // namespace ift::encoder

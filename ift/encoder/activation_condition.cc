@@ -1259,27 +1259,19 @@ StatusOr<ProbabilityBound> ActivationCondition::ProbabilityBound(
     return freq::ProbabilityBound(1.0, 1.0);
   }
 
-  std::vector<freq::ProbabilityBound> bounds;
-  bool is_conjunctive = conditions_.size() > 1;
-  for (const auto& segment_set : conditions_) {
-    freq::ProbabilityBound set_bound = freq::ProbabilityBound::Zero();
+  if (conditions_.size() == 1) {
+    const auto& segment_set = conditions_[0];
     size_t size = segment_set.size();
     if (size == 0) {
       return absl::InternalError("Unexpected empty disjunctive group.");
-    } else if (size > 1) {
-      set_bound = calculator.ComputeMergedProbability(segment_set);
-    } else {
-      segment_index_t s = *segment_set.min();
-      set_bound = calculator.ComputeProbability(s);
     }
-
-    if (!is_conjunctive) {
-      return set_bound;
+    if (size > 1) {
+      return calculator.ComputeMergedProbability(segment_set);
     }
-    bounds.push_back(set_bound);
+    return calculator.ComputeProbability(*segment_set.min());
   }
 
-  return calculator.ComputeConjunctiveProbability(bounds);
+  return calculator.ComputeConjunctiveClauseProbability(conditions_);
 }
 
 StatusOr<double> ActivationCondition::MergedProbability(
@@ -1297,37 +1289,48 @@ StatusOr<ProbabilityBound> ActivationCondition::MergedProbabilityBound(
     return freq::ProbabilityBound(1.0, 1.0);
   }
 
-  std::vector<freq::ProbabilityBound> bounds;
-  bool is_conjunctive = conditions_.size() > 1;
-  for (const auto& segment_set : conditions_) {
-    freq::ProbabilityBound set_bound = freq::ProbabilityBound::Zero();
+  if (conditions_.size() == 1) {
+    const auto& segment_set = conditions_[0];
     size_t size = segment_set.size();
     if (size == 0) {
       return absl::InternalError("Unexpected empty disjunctive group.");
-    } else if (size > 1) {
+    }
+    if (size > 1) {
       if (segment_set.contains(merged_segment_index)) {
         SegmentSet effective = segment_set;
+        effective.erase(merged_segment_index);
         effective.union_set(merged_segments);
-        set_bound = calculator.ComputeMergedProbability(effective);
-      } else {
-        set_bound = calculator.ComputeMergedProbability(segment_set);
+        return calculator.ComputeMergedProbability(effective);
       }
-    } else {
-      segment_index_t s = *segment_set.min();
-      if (s == merged_segment_index) {
-        set_bound = calculator.ComputeMergedProbability(merged_segments);
-      } else {
-        set_bound = calculator.ComputeProbability(s);
-      }
+      return calculator.ComputeMergedProbability(segment_set);
     }
-
-    if (!is_conjunctive) {
-      return set_bound;
+    segment_index_t s = *segment_set.min();
+    if (s == merged_segment_index) {
+      return calculator.ComputeMergedProbability(merged_segments);
     }
-    bounds.push_back(set_bound);
+    return calculator.ComputeProbability(s);
   }
 
-  return calculator.ComputeConjunctiveProbability(bounds);
+  absl::InlinedVector<SegmentSet, 8> effective_clauses;
+  effective_clauses.reserve(conditions_.size());
+  for (const auto& segment_set : conditions_) {
+    if (segment_set.empty()) {
+      return absl::InternalError("Unexpected empty disjunctive group.");
+    }
+    if (segment_set.contains(merged_segment_index)) {
+      if (segment_set.size() == 1) {
+        effective_clauses.push_back(merged_segments);
+      } else {
+        SegmentSet effective = segment_set;
+        effective.erase(merged_segment_index);
+        effective.union_set(merged_segments);
+        effective_clauses.push_back(std::move(effective));
+      }
+    } else {
+      effective_clauses.push_back(segment_set);
+    }
+  }
+  return calculator.ComputeConjunctiveClauseProbability(effective_clauses);
 }
 
 }  // namespace ift::encoder

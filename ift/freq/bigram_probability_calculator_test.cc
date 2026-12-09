@@ -1,11 +1,15 @@
 #include "ift/freq/bigram_probability_calculator.h"
 
+#include <cstddef>
+#include <cstdint>
 #include <memory>
+#include <random>
 #include <stdexcept>
 #include <utility>
 #include <vector>
 
 #include "absl/status/status.h"
+#include "absl/types/span.h"
 #include "gtest/gtest.h"
 #include "ift/common/int_set.h"
 #include "ift/encoder/segment.h"
@@ -1021,6 +1025,284 @@ TEST(BigramProbabilityCalculatorTest, ClearCache) {
   EXPECT_DOUBLE_EQ(subset_after.Min(), subset.Min());
   EXPECT_DOUBLE_EQ(subset_after.Max(), subset.Max());
   EXPECT_GT(calc->CacheSize(), 0);
+}
+
+TEST(BigramProbabilityCalculatorTest,
+     ComputeConjunctiveClauseProbability_ExactPairBigram) {
+  // Realizable 100-page distribution:
+  //   a: 70, b: 60, c: 50, ab: 40, ac: 5, bc: 10
+  UnicodeFrequencies frequencies{
+      {{'z', 'z'}, 100}, {{'a', 'a'}, 70}, {{'b', 'b'}, 60},
+      {{'c', 'c'}, 50},  {{'a', 'b'}, 40}, {{'a', 'c'}, 5},
+      {{'b', 'c'}, 10},
+  };
+  auto calc =
+      std::make_shared<BigramProbabilityCalculator>(std::move(frequencies));
+  auto segments = SegmentList::Create({
+      Segment{{'a'}},
+      Segment{{'b'}},
+      Segment{{'c'}},
+  });
+  auto seg_calc = *ProbabilityCalculator::BindToSegments(calc, segments);
+
+  // Two single-codepoint clauses recover the exact bigram probability.
+  std::vector<SegmentSet> ab = {{0}, {1}};
+  auto b_ab = seg_calc->ComputeConjunctiveClauseProbability(ab);
+  ASSERT_TRUE(b_ab.ok()) << b_ab.status();
+  EXPECT_NEAR(b_ab->Min(), 0.40, 1e-12);
+  EXPECT_NEAR(b_ab->Max(), 0.40, 1e-12);
+
+  // Three clauses: pairwise upper bound P(a AND c) = 0.05 bounds P(a AND b AND c)
+  // far tighter than min(0.7, 0.6, 0.5) = 0.5.
+  std::vector<SegmentSet> abc = {{0}, {1}, {2}};
+  auto b_abc = seg_calc->ComputeConjunctiveClauseProbability(abc);
+  ASSERT_TRUE(b_abc.ok()) << b_abc.status();
+  EXPECT_NEAR(b_abc->Min(), 0.0, 1e-12);
+  EXPECT_NEAR(b_abc->Max(), 0.05, 1e-12);
+}
+
+TEST(BigramProbabilityCalculatorTest,
+     ComputeConjunctiveClauseProbability_CommonDisjunctionFactoring) {
+  // Realizable 100-page distribution:
+  //   60 pages: {d}
+  //   10 pages: {a, b}
+  //   10 pages: {a}
+  //   10 pages: {b}
+  //   10 pages: {}
+  // True P((d OR a) AND (d OR b)) = P(d OR (a AND b)) = 0.60 + 0.10 = 0.70.
+  UnicodeFrequencies frequencies{
+      {{'z', 'z'}, 100}, {{'d', 'd'}, 60}, {{'a', 'a'}, 20},
+      {{'b', 'b'}, 20},  {{'a', 'b'}, 10}, {{'a', 'd'}, 0},
+      {{'b', 'd'}, 0},
+  };
+  auto calc =
+      std::make_shared<BigramProbabilityCalculator>(std::move(frequencies));
+  auto segments = SegmentList::Create({
+      Segment{{'a'}},
+      Segment{{'b'}},
+      Segment{{'d'}},
+      Segment{{'z'}},  // saturated (P = 1.0)
+  });
+  auto seg_calc = *ProbabilityCalculator::BindToSegments(calc, segments);
+
+  std::vector<SegmentSet> clauses = {{0, 2}, {1, 2}};
+  auto bound = seg_calc->ComputeConjunctiveClauseProbability(clauses);
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  EXPECT_NEAR(bound->Min(), 0.70, 1e-12);
+  EXPECT_NEAR(bound->Max(), 0.70, 1e-12);
+
+  // Saturated common disjunction immediately yields [1.0, 1.0].
+  std::vector<SegmentSet> sat_clauses = {{0, 3}, {1, 3}};
+  auto sat_bound = seg_calc->ComputeConjunctiveClauseProbability(sat_clauses);
+  ASSERT_TRUE(sat_bound.ok()) << sat_bound.status();
+  EXPECT_EQ(*sat_bound, (ProbabilityBound{1.0, 1.0}));
+}
+
+TEST(BigramProbabilityCalculatorTest,
+     ComputeConjunctiveClauseProbability_CartesianAndShannonAvoidCollapse) {
+  // Realizable 100-page distribution where (a AND b) occurs on 80 pages and
+  // (c AND d) occurs on 80 pages (65 overlap, 15 each only):
+  //   65 pages: {a, b, c, d}
+  //   15 pages: {a, b}
+  //   15 pages: {c, d}
+  //    5 pages: {}
+  // True P((a AND b) OR (c AND d)) = 0.95.
+  // Old Frechet on 4 clauses (each P=0.95) gave [0.80, 0.95].
+  // With Cartesian factoring, F0 = (a AND b) has [0.80, 0.80], F1 = (c AND d)
+  // has [0.80, 0.80], P(a AND c) = 0.65 => lower >= 0.80 + 0.80 - 0.65 = 0.95!
+  UnicodeFrequencies frequencies{
+      {{'z', 'z'}, 100}, {{'a', 'a'}, 80}, {{'b', 'b'}, 80}, {{'c', 'c'}, 80},
+      {{'d', 'd'}, 80},  {{'a', 'b'}, 80}, {{'c', 'd'}, 80}, {{'a', 'c'}, 65},
+      {{'a', 'd'}, 65},  {{'b', 'c'}, 65}, {{'b', 'd'}, 65},
+  };
+  auto calc =
+      std::make_shared<BigramProbabilityCalculator>(std::move(frequencies));
+  auto segments = SegmentList::Create({
+      Segment{{'a'}},
+      Segment{{'b'}},
+      Segment{{'c'}},
+      Segment{{'d'}},
+  });
+  auto seg_calc = *ProbabilityCalculator::BindToSegments(calc, segments);
+
+  std::vector<SegmentSet> cartesian = {{0, 2}, {0, 3}, {1, 2}, {1, 3}};
+  auto bound = seg_calc->ComputeConjunctiveClauseProbability(cartesian);
+  ASSERT_TRUE(bound.ok()) << bound.status();
+  EXPECT_NEAR(bound->Min(), 0.95, 1e-12);
+  EXPECT_NEAR(bound->Max(), 0.95, 1e-12);
+}
+
+TEST(BigramProbabilityCalculatorTest,
+     ComputeConjunctiveClauseProbability_EdgeCasesAndNoisyData) {
+  // Synthetic noisy data where P(a, b) > min(P(a), P(b)) plus empty segment
+  // (saturated = true) and feature-tagged segment.
+  UnicodeFrequencies frequencies{
+      {{'z', 'z'}, 100},
+      {{'a', 'a'}, 10},
+      {{'b', 'b'}, 20},
+      {{'a', 'b'}, 40},  // noisy: exceeds min(10, 20)
+  };
+  auto calc =
+      std::make_shared<BigramProbabilityCalculator>(std::move(frequencies));
+  SubsetDefinition tagged{'a'};
+  tagged.feature_tags.insert(HB_TAG('l', 'i', 'g', 'a'));
+
+  auto segments = SegmentList::Create({
+      Segment{{'a'}},
+      Segment{{'b'}},
+      Segment{{}},       // 2: empty definition -> always true [1, 1]
+      Segment{tagged},   // 3: codepoint + feature tag
+  });
+  auto seg_calc = *ProbabilityCalculator::BindToSegments(calc, segments);
+
+  // Noisy bigram must still produce a valid clamped ProbabilityBound.
+  auto noisy = seg_calc->ComputeConjunctiveClauseProbability(
+      std::vector<SegmentSet>{{0}, {1}});
+  ASSERT_TRUE(noisy.ok()) << noisy.status();
+  EXPECT_GE(noisy->Min(), 0.0);
+  EXPECT_LE(noisy->Min(), noisy->Max());
+  EXPECT_LE(noisy->Max(), 1.0);
+
+  // Empty-definition segment is always true [1, 1], so (empty AND b) == b.
+  auto with_empty = seg_calc->ComputeConjunctiveClauseProbability(
+      std::vector<SegmentSet>{{2}, {1}});
+  ASSERT_TRUE(with_empty.ok()) << with_empty.status();
+  EXPECT_NEAR(with_empty->Min(), 0.20, 1e-12);
+  EXPECT_NEAR(with_empty->Max(), 0.20, 1e-12);
+
+  // Feature-tagged segment must not falsely collapse upper bound to 0.
+  auto with_tag = seg_calc->ComputeConjunctiveClauseProbability(
+      std::vector<SegmentSet>{{3}, {1}});
+  ASSERT_TRUE(with_tag.ok()) << with_tag.status();
+  EXPECT_LE(with_tag->Min(), with_tag->Max());
+  EXPECT_GE(with_tag->Max(), 0.10);
+
+  // Empty clause returns InternalError.
+  EXPECT_FALSE(
+      seg_calc->ComputeConjunctiveClauseProbability(
+                  std::vector<SegmentSet>{{}, {0}})
+          .ok());
+}
+
+TEST(BigramProbabilityCalculatorTest,
+     ComputeConjunctiveClauseProbability_SoundnessSweep) {
+  std::mt19937 rng(20261209);
+  constexpr uint32_t kNumVars = 6;
+  constexpr uint32_t kNumOutcomes = 200;
+
+  // Diverse CNF structures covering leaf conjunctions, common disjunctions,
+  // disjoint components, Cartesian OR, Shannon splits, and subsumed clauses.
+  const std::vector<std::vector<SegmentSet>> test_cnfs = {
+      {{0}, {1}},
+      {{0}, {1}, {2}},
+      {{0, 1}, {2, 3}},
+      {{0, 4}, {1, 4}},
+      {{0, 1, 5}, {2, 3, 5}, {0, 2, 5}},
+      {{0, 2}, {0, 3}, {1, 2}, {1, 3}},
+      {{0, 2, 4}, {0, 3, 4}, {1, 2, 4}, {1, 3, 4}, {5}},
+      {{0, 1, 2}, {0, 1, 3}, {2, 3}},
+      {{0, 1}, {1, 2}, {2, 3}, {3, 4}},
+      {{0, 1}, {0, 1, 2}, {3, 4}},
+  };
+
+  for (int trial = 0; trial < 30; ++trial) {
+    // Generate a random realizable joint distribution over 200 pages across
+    // 8 codepoints (grouped into 6 segments, some multi-codepoint).
+    constexpr uint32_t kNumCps = 8;
+    std::vector<uint32_t> pages(kNumOutcomes, 0);
+    std::vector<double> base_probs(kNumCps);
+    std::uniform_real_distribution<double> u01(0.05, 0.95);
+    for (uint32_t c = 0; c < kNumCps; ++c) {
+      base_probs[c] = u01(rng);
+    }
+    // Mix independent pages and correlated cluster pages.
+    for (uint32_t p = 0; p < kNumOutcomes; ++p) {
+      uint32_t mask = 0;
+      bool cluster = (p % 3 == 0);
+      for (uint32_t c = 0; c < kNumCps; ++c) {
+        double thresh = cluster ? std::min(0.95, base_probs[c] + 0.3)
+                                : std::max(0.05, base_probs[c] - 0.2);
+        if (u01(rng) < thresh) {
+          mask |= (uint32_t{1} << c);
+        }
+      }
+      pages[p] = mask;
+    }
+
+    UnicodeFrequenciesBuilder builder;
+    builder.Add('z', 'z', kNumOutcomes);
+    for (uint32_t i = 0; i < kNumCps; ++i) {
+      uint32_t count_i = 0;
+      for (uint32_t mask : pages) {
+        if ((mask & (uint32_t{1} << i)) != 0) ++count_i;
+      }
+      builder.Add('a' + i, 'a' + i, count_i);
+      for (uint32_t j = i + 1; j < kNumCps; ++j) {
+        uint32_t count_ij = 0;
+        for (uint32_t mask : pages) {
+          if ((mask & (uint32_t{1} << i)) != 0 &&
+              (mask & (uint32_t{1} << j)) != 0) {
+            ++count_ij;
+          }
+        }
+        builder.Add('a' + i, 'a' + j, count_ij);
+      }
+    }
+
+    auto calc =
+        std::make_shared<BigramProbabilityCalculator>(builder.Build());
+    // 6 segments covering the 8 codepoints (segments 4 and 5 have 2 codepoints).
+    const std::vector<uint32_t> seg_cp_masks = {
+        1u << 0,
+        1u << 1,
+        1u << 2,
+        1u << 3,
+        (1u << 4) | (1u << 6),
+        (1u << 5) | (1u << 7),
+    };
+    static_assert(kNumVars == 6);
+    auto segments = SegmentList::Create({
+        Segment{{'a'}},
+        Segment{{'b'}},
+        Segment{{'c'}},
+        Segment{{'d'}},
+        Segment{{'e', 'g'}},
+        Segment{{'f', 'h'}},
+    });
+    auto seg_calc = *ProbabilityCalculator::BindToSegments(calc, segments);
+
+    for (const auto& cnf : test_cnfs) {
+      // Exact ground-truth probability over the realizable page distribution.
+      uint32_t sat_pages = 0;
+      for (uint32_t page_mask : pages) {
+        bool cnf_sat = true;
+        for (const SegmentSet& clause : cnf) {
+          bool clause_sat = false;
+          for (uint32_t s : clause) {
+            if ((page_mask & seg_cp_masks[s]) != 0) {
+              clause_sat = true;
+              break;
+            }
+          }
+          if (!clause_sat) {
+            cnf_sat = false;
+            break;
+          }
+        }
+        if (cnf_sat) ++sat_pages;
+      }
+      double true_prob = static_cast<double>(sat_pages) / kNumOutcomes;
+
+      auto bound = seg_calc->ComputeConjunctiveClauseProbability(cnf);
+      ASSERT_TRUE(bound.ok()) << bound.status();
+      EXPECT_LE(bound->Min(), true_prob + 1e-12)
+          << "trial=" << trial << " bound=" << bound->ToString()
+          << " true_prob=" << true_prob;
+      EXPECT_GE(bound->Max(), true_prob - 1e-12)
+          << "trial=" << trial << " bound=" << bound->ToString()
+          << " true_prob=" << true_prob;
+    }
+  }
 }
 
 }  // namespace ift::freq

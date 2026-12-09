@@ -11,7 +11,9 @@
 
 #include "absl/container/btree_set.h"
 #include "absl/container/inlined_vector.h"
+#include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/types/span.h"
 #include "hb.h"
 #include "ift/common/int_set.h"
 #include "ift/common/try.h"
@@ -19,12 +21,14 @@
 #include "ift/encoder/segment_list.h"
 #include "ift/encoder/subset_definition.h"
 #include "ift/encoder/types.h"
+#include "ift/freq/cnf_decomposition.h"
 #include "ift/freq/probability_bound.h"
 #include "ift/freq/probability_calculator.h"
 #include "ift/freq/segment_probability_cache.h"
 
 using absl::btree_set;
 using absl::InlinedVector;
+using absl::Span;
 using absl::StatusOr;
 using ift::common::CodepointSet;
 using ift::common::SegmentSet;
@@ -64,7 +68,14 @@ class BigramSegmentProbabilityCalculator final
     return calculator_->ComputeConjunctiveProbability(bounds);
   }
 
+  StatusOr<ProbabilityBound> ComputeConjunctiveClauseProbability(
+      Span<const SegmentSet> clauses) const override;
+
  private:
+  static constexpr int kMaxShannonDepth = 4;
+  static constexpr int kMaxShannonSplits = 16;
+  static constexpr size_t kMaxDirectCrossPairs = 1024;
+
   using BigramSegmentCacheEntry =
       BigramProbabilityCalculator::BigramSegmentCacheEntry;
 
@@ -75,6 +86,44 @@ class BigramSegmentProbabilityCalculator final
           return calculator_->ComputeSegmentEntry(segment.Definition());
         });
   }
+
+  ProbabilityBound EvalClause(const SegmentSet& clause) const {
+    if (clause.empty()) {
+      return ProbabilityBound(1.0, 1.0);
+    }
+    if (clause.size() == 1) {
+      return ComputeProbability(*clause.min());
+    }
+    return ComputeMergedProbability(clause);
+  }
+
+  // For disjoint segment sets `a` and `b`, computes:
+  //   first  = max_{u in a, v in b} P(u AND v)  (valid lower bound on P(a AND b))
+  //   second = sum_{u in a, v in b} P(u AND v)  (valid upper bound when neither
+  //            set has feature tags; 1.0 if either set has feature tags)
+  // Returns std::nullopt if the codepoint product exceeds kMaxDirectCrossPairs
+  // or if codepoints overlap across segments.
+  std::optional<std::pair<double, double>> DirectCrossPairBound(
+      const SegmentSet& a, const SegmentSet& b) const;
+
+  // Returns a sound upper bound on P(a AND b) combining:
+  //   - min(upper(a), upper(b))
+  //   - direct pairwise bigram union bound on (a \ b) x (b \ a)
+  //   - inclusion-exclusion: upper(a) + upper(b) - lower(a OR b)
+  // `upper_cutoff` allows skipping the union evaluation when inclusion-exclusion
+  // cannot mathematically beat `min(current_upper, upper_cutoff)`.
+  double PairUpperBound(
+      const SegmentSet& a, const SegmentSet& b,
+      std::optional<ProbabilityBound> b_a = std::nullopt,
+      std::optional<ProbabilityBound> b_b = std::nullopt,
+      std::optional<ProbabilityBound> b_union = std::nullopt,
+      double upper_cutoff = 1.0) const;
+
+  ProbabilityBound EvalLeafConjunction(Span<const SegmentSet> clauses) const;
+
+  ProbabilityBound EvalCnfBound(Span<const SegmentSet> clauses, int depth,
+                                int& budget,
+                                bool needs_simplify = false) const;
 
   std::shared_ptr<const BigramProbabilityCalculator> calculator_;
   mutable SegmentProbabilityCache<BigramSegmentCacheEntry> segment_cache_;
@@ -434,6 +483,563 @@ ProbabilityBound BigramSegmentProbabilityCalculator::ComputeMergedProbability(
                              dawson_sankoff_bound);
 
   return calculator_->ApplyFeatureTags(feature_tags, *cache_entry);
+}
+
+std::optional<std::pair<double, double>>
+BigramSegmentProbabilityCalculator::DirectCrossPairBound(
+    const SegmentSet& a, const SegmentSet& b) const {
+  if (a.empty() || b.empty()) {
+    return std::nullopt;
+  }
+
+  segment_cache_.SyncSize();
+  InlinedVector<const BigramSegmentCacheEntry*, 8> entries_a;
+  InlinedVector<const BigramSegmentCacheEntry*, 8> entries_b;
+  entries_a.reserve(a.size());
+  entries_b.reserve(b.size());
+
+  size_t n_a = 0;
+  size_t n_b = 0;
+  bool has_feature_tags = false;
+  CodepointSet cps_a;
+  CodepointSet cps_b;
+
+  for (segment_index_t s : a) {
+    const BigramSegmentCacheEntry& entry = GetOrComputeSegmentEntry(s);
+    if (entry.saturated) {
+      return std::nullopt;
+    }
+    entries_a.push_back(&entry);
+    n_a += entry.cps.size();
+    if (entry.has_feature_tags) {
+      has_feature_tags = true;
+    }
+    if (n_a > kMaxDirectCrossPairs) {
+      return std::nullopt;
+    }
+  }
+  for (segment_index_t s : b) {
+    const BigramSegmentCacheEntry& entry = GetOrComputeSegmentEntry(s);
+    if (entry.saturated) {
+      return std::nullopt;
+    }
+    entries_b.push_back(&entry);
+    n_b += entry.cps.size();
+    if (entry.has_feature_tags) {
+      has_feature_tags = true;
+    }
+    if (n_a > 0 && n_b > kMaxDirectCrossPairs / n_a) {
+      return std::nullopt;
+    }
+  }
+
+  if (n_a == 0 || n_b == 0) {
+    if (has_feature_tags) {
+      return std::nullopt;
+    }
+    return std::make_pair(0.0, 0.0);
+  }
+
+  for (const auto* entry : entries_a) {
+    for (uint32_t cp : entry->cps) {
+      cps_a.insert(cp);
+    }
+  }
+  if (cps_a.size() != n_a) {
+    return std::nullopt;
+  }
+  for (const auto* entry : entries_b) {
+    for (uint32_t cp : entry->cps) {
+      cps_b.insert(cp);
+    }
+  }
+  if (cps_b.size() != n_b || cps_a.intersects(cps_b)) {
+    return std::nullopt;
+  }
+
+  double max_pair_prob = 0.0;
+  double sum_pair_prob = 0.0;
+  const UnicodeFrequencies& freqs = calculator_->frequencies_;
+  for (const auto* ea : entries_a) {
+    for (size_t i = 0; i < ea->cp_ids.size(); ++i) {
+      auto id_a = ea->cp_ids[i];
+      double p_a = ea->unigram_probs[i];
+      for (const auto* eb : entries_b) {
+        for (size_t j = 0; j < eb->cp_ids.size(); ++j) {
+          double p_ij =
+              freqs.ProbabilityForIds(id_a, eb->cp_ids[j], p_a, eb->unigram_probs[j]);
+          sum_pair_prob += p_ij;
+          if (p_ij > max_pair_prob) {
+            max_pair_prob = p_ij;
+          }
+        }
+      }
+    }
+  }
+
+  return std::make_pair(max_pair_prob,
+                        has_feature_tags ? 1.0 : sum_pair_prob);
+}
+
+double BigramSegmentProbabilityCalculator::PairUpperBound(
+    const SegmentSet& a, const SegmentSet& b,
+    std::optional<ProbabilityBound> b_a, std::optional<ProbabilityBound> b_b,
+    std::optional<ProbabilityBound> b_union, double upper_cutoff) const {
+  ProbabilityBound ba = b_a.has_value() ? *b_a : EvalClause(a);
+  ProbabilityBound bb = b_b.has_value() ? *b_b : EvalClause(b);
+  double upper = std::min(ba.Max(), bb.Max());
+  if (upper <= 0.0) {
+    return 0.0;
+  }
+
+  // Direct cross-pair bigram union bound:
+  //   a AND b = (a n b) OR ((a \ b) AND (b \ a))
+  //   P(a AND b) <= upper(a n b) + sum_{u in a\b, v in b\a} P(u AND v).
+  if (!a.intersects(b)) {
+    if (auto cross = DirectCrossPairBound(a, b); cross.has_value()) {
+      upper = std::min(upper, cross->second);
+    }
+  } else {
+    SegmentSet common = a;
+    common.intersect(b);
+    SegmentSet a_rem = a;
+    a_rem.subtract(common);
+    SegmentSet b_rem = b;
+    b_rem.subtract(common);
+    if (!a_rem.empty() && !b_rem.empty()) {
+      if (auto cross = DirectCrossPairBound(a_rem, b_rem); cross.has_value()) {
+        double common_max = EvalClause(common).Max();
+        upper = std::min(upper, common_max + cross->second);
+      }
+    }
+  }
+
+  // Inclusion-exclusion: P(a AND b) = P(a) + P(b) - P(a OR b).
+  // Since lower(a OR b) <= 1.0, this can only beat target = min(upper,
+  // upper_cutoff) when ba.Max() + bb.Max() - 1.0 < target (in particular, it
+  // can never improve when either ba.Max() >= 1.0 or bb.Max() >= 1.0).
+  double target = std::min(upper, upper_cutoff);
+  if (ba.Max() + bb.Max() - 1.0 < target) {
+    ProbabilityBound bu;
+    if (b_union.has_value()) {
+      bu = *b_union;
+    } else {
+      SegmentSet u = a;
+      u.union_set(b);
+      bu = EvalClause(u);
+    }
+    upper = std::min(upper, ba.Max() + bb.Max() - bu.Min());
+  }
+  return std::clamp(upper, 0.0, 1.0);
+}
+
+ProbabilityBound BigramSegmentProbabilityCalculator::EvalLeafConjunction(
+    Span<const SegmentSet> clauses) const {
+  size_t m = clauses.size();
+  if (m == 0) {
+    return ProbabilityBound(1.0, 1.0);
+  }
+  if (m == 1) {
+    return EvalClause(clauses[0]);
+  }
+
+  InlinedVector<ProbabilityBound, 16> bounds;
+  bounds.reserve(m);
+  double sum_min = 0.0;
+  double upper = 1.0;
+  for (const SegmentSet& c : clauses) {
+    ProbabilityBound b = EvalClause(c);
+    bounds.push_back(b);
+    sum_min += b.Min();
+    if (b.Max() < upper) {
+      upper = b.Max();
+    }
+  }
+  if (upper <= 0.0) {
+    return ProbabilityBound(0.0, 0.0);
+  }
+
+  double lower = sum_min - static_cast<double>(m - 1);
+
+  // Union-complement Frechet lower bound:
+  //   P(AND_i C_i) >= sum_i P(C_i) - (m - 1) * P(OR_i C_i).
+  SegmentSet all_union = clauses[0];
+  for (size_t i = 1; i < m; ++i) {
+    all_union.union_set(clauses[i]);
+  }
+  ProbabilityBound b_union = EvalClause(all_union);
+  lower = std::max(lower, sum_min - static_cast<double>(m - 1) * b_union.Max());
+
+  if (m == 2) {
+    upper = std::min(upper, PairUpperBound(clauses[0], clauses[1], bounds[0],
+                                           bounds[1], b_union));
+    SegmentSet common = clauses[0];
+    common.intersect(clauses[1]);
+    SegmentSet a_rem = clauses[0];
+    a_rem.subtract(common);
+    SegmentSet b_rem = clauses[1];
+    b_rem.subtract(common);
+    if (!common.empty()) {
+      lower = std::max(lower, EvalClause(common).Min());
+    }
+    if (!a_rem.empty() && !b_rem.empty()) {
+      if (auto cross = DirectCrossPairBound(a_rem, b_rem); cross.has_value()) {
+        lower = std::max(lower, cross->first);
+      }
+    }
+  } else {
+    // Tighten upper bound via pairwise P(C_i AND C_j) bounds. For large m,
+    // check pairs among the 6 clauses with smallest upper bounds.
+    InlinedVector<size_t, 16> pair_indices(m);
+    for (size_t i = 0; i < m; ++i) {
+      pair_indices[i] = i;
+    }
+    if (m > 12) {
+      std::partial_sort(pair_indices.begin(), pair_indices.begin() + 6,
+                        pair_indices.end(), [&](size_t a, size_t b) {
+                          return bounds[a].Max() < bounds[b].Max();
+                        });
+      pair_indices.resize(6);
+    }
+    for (size_t a = 0; a < pair_indices.size() && upper > 0.0; ++a) {
+      size_t i = pair_indices[a];
+      for (size_t b = a + 1; b < pair_indices.size() && upper > 0.0; ++b) {
+        size_t j = pair_indices[b];
+        upper = std::min(
+            upper, PairUpperBound(clauses[i], clauses[j], bounds[i], bounds[j],
+                                  std::nullopt, upper));
+      }
+    }
+  }
+
+  upper = std::clamp(upper, 0.0, 1.0);
+  lower = std::clamp(lower, 0.0, upper);
+  return ProbabilityBound(lower, upper);
+}
+
+ProbabilityBound BigramSegmentProbabilityCalculator::EvalCnfBound(
+    Span<const SegmentSet> clauses, int depth, int& budget,
+    bool needs_simplify) const {
+  if (clauses.empty()) {
+    return ProbabilityBound(1.0, 1.0);
+  }
+  if (clauses.size() == 1) {
+    return EvalClause(clauses[0]);
+  }
+
+  // 1. Factor out common disjunction D: AND_i (D OR E_i) == D OR (AND_i E_i).
+  //    Done before simplification because removing superset clauses does not
+  //    change the intersection of all clauses, and saturating D avoids O(m^2)
+  //    simplification altogether.
+  SegmentSet common = ExtractCommonDisjunction(clauses);
+  if (!common.empty()) {
+    for (const SegmentSet& c : clauses) {
+      if (c.size() == common.size()) {
+        return EvalClause(common);
+      }
+    }
+
+    ProbabilityBound b_d = EvalClause(common);
+    if (b_d.Min() >= 1.0) {
+      return ProbabilityBound(1.0, 1.0);
+    }
+    std::vector<SegmentSet> rem;
+    rem.reserve(clauses.size());
+    for (const SegmentSet& c : clauses) {
+      SegmentSet diff = c;
+      diff.subtract(common);
+      rem.push_back(std::move(diff));
+    }
+    if (needs_simplify) {
+      SimplifyCnfClauses(rem);
+    }
+    ProbabilityBound b_f = EvalCnfBound(rem, depth, budget);
+
+    double lower = std::max(b_d.Min(), b_f.Min());
+    double upper = std::min(1.0, b_d.Max() + b_f.Max());
+
+    // Since D AND F <= D AND E_i for every i:
+    //   P(D OR F) = P(D) + P(F) - P(D AND F) >= P(D) + P(F) - upper(D AND E_i).
+    if (b_d.Min() > 0.0 && b_f.Min() > 0.0 && lower < upper) {
+      InlinedVector<size_t, 8> order(rem.size());
+      for (size_t i = 0; i < rem.size(); ++i) {
+        order[i] = i;
+      }
+      size_t limit = std::min<size_t>(rem.size(), 4);
+      if (rem.size() > limit) {
+        std::partial_sort(order.begin(), order.begin() + limit, order.end(),
+                          [&](size_t a, size_t b) {
+                            return rem[a].size() < rem[b].size();
+                          });
+      }
+      for (size_t k = 0; k < limit && lower < upper; ++k) {
+        double cutoff = b_d.Min() + b_f.Min() - lower;
+        if (cutoff <= 0.0) {
+          break;
+        }
+        double p_de_upper = PairUpperBound(common, rem[order[k]], b_d,
+                                           std::nullopt, std::nullopt, cutoff);
+        lower = std::max(lower, b_d.Min() + b_f.Min() - p_de_upper);
+      }
+    }
+
+    // Also clamp upper against original clauses C_i = D OR E_i when D is not
+    // already saturated (captures positive correlation between D and E_i).
+    if (b_d.Max() < 1.0 && upper > lower) {
+      if (clauses.size() <= 4) {
+        for (const SegmentSet& c : clauses) {
+          upper = std::min(upper, EvalClause(c).Max());
+        }
+      } else {
+        size_t min_idx = 0;
+        for (size_t i = 1; i < clauses.size(); ++i) {
+          if (clauses[i].size() < clauses[min_idx].size()) {
+            min_idx = i;
+          }
+        }
+        upper = std::min(upper, EvalClause(clauses[min_idx]).Max());
+      }
+    }
+
+    upper = std::clamp(upper, 0.0, 1.0);
+    lower = std::clamp(lower, 0.0, upper);
+    return ProbabilityBound(lower, upper);
+  }
+
+  std::vector<SegmentSet> simplified_storage;
+  if (needs_simplify) {
+    simplified_storage.assign(clauses.begin(), clauses.end());
+    SimplifyCnfClauses(simplified_storage);
+    clauses = simplified_storage;
+    if (clauses.size() == 1) {
+      return EvalClause(clauses[0]);
+    }
+  }
+
+  // 2. Split into conjunctive connected components on disjoint segment sets.
+  std::vector<std::vector<SegmentSet>> comps =
+      SplitConjunctiveComponents(clauses);
+  if (comps.size() > 1) {
+    bool all_singletons = true;
+    for (const auto& comp : comps) {
+      if (comp.size() > 1) {
+        all_singletons = false;
+        break;
+      }
+    }
+    if (all_singletons) {
+      return EvalLeafConjunction(clauses);
+    }
+
+    size_t k = comps.size();
+    InlinedVector<ProbabilityBound, 8> comp_bounds;
+    InlinedVector<const SegmentSet*, 8> comp_superset_clauses;
+    comp_bounds.reserve(k);
+    comp_superset_clauses.reserve(k);
+    double sum_min = 0.0;
+    double upper = 1.0;
+    for (const auto& comp : comps) {
+      ProbabilityBound b = (comp.size() == 1)
+                               ? EvalClause(comp[0])
+                               : EvalCnfBound(comp, depth, budget);
+      comp_bounds.push_back(b);
+      sum_min += b.Min();
+      upper = std::min(upper, b.Max());
+      // Any individual clause C in `comp` is a superset event of `comp`
+      // (since `comp` is a conjunction of its clauses). Pick the smallest one.
+      const SegmentSet* smallest = &comp[0];
+      for (size_t i = 1; i < comp.size(); ++i) {
+        if (comp[i].size() < smallest->size()) {
+          smallest = &comp[i];
+        }
+      }
+      comp_superset_clauses.push_back(smallest);
+    }
+    if (upper <= 0.0) {
+      return ProbabilityBound(0.0, 0.0);
+    }
+
+    double lower = sum_min - static_cast<double>(k - 1);
+    // Union-complement Frechet bound:
+    //   P(AND_r Phi_r) >= sum_r P(Phi_r) - (k - 1) * P(OR_r Phi_r)
+    //   and OR_r Phi_r <= OR_r C_r.
+    SegmentSet superset_union = *comp_superset_clauses[0];
+    for (size_t r = 1; r < k; ++r) {
+      superset_union.union_set(*comp_superset_clauses[r]);
+    }
+    ProbabilityBound b_union = EvalClause(superset_union);
+    lower = std::max(lower, sum_min - static_cast<double>(k - 1) * b_union.Max());
+
+    if (k <= 8) {
+      for (size_t r = 0; r < k && upper > 0.0; ++r) {
+        for (size_t s = r + 1; s < k && upper > 0.0; ++s) {
+          // Since Phi_r <= C_r and Phi_s <= C_s, Phi_r AND Phi_s <= C_r AND C_s.
+          std::optional<ProbabilityBound> br =
+              (comps[r].size() == 1) ? std::make_optional(comp_bounds[r])
+                                     : std::nullopt;
+          std::optional<ProbabilityBound> bs =
+              (comps[s].size() == 1) ? std::make_optional(comp_bounds[s])
+                                     : std::nullopt;
+          std::optional<ProbabilityBound> bu =
+              (k == 2) ? std::make_optional(b_union) : std::nullopt;
+          upper = std::min(
+              upper, PairUpperBound(*comp_superset_clauses[r],
+                                    *comp_superset_clauses[s], br, bs, bu,
+                                    upper));
+        }
+      }
+    }
+    upper = std::clamp(upper, 0.0, 1.0);
+    lower = std::clamp(lower, 0.0, upper);
+    return ProbabilityBound(lower, upper);
+  }
+
+  // 3. Exact Cartesian disjunctive factoring: Phi == F_0 OR ... OR F_{r-1}.
+  if (auto factors = TryFactorCartesianDisjunction(clauses);
+      factors.has_value()) {
+    size_t num_factors = factors->size();
+    InlinedVector<ProbabilityBound, 8> f_bounds;
+    InlinedVector<const SegmentSet*, 8> f_superset_clauses;
+    f_bounds.reserve(num_factors);
+    f_superset_clauses.reserve(num_factors);
+    double lower = 0.0;
+    double sum_max = 0.0;
+    for (const auto& factor : *factors) {
+      ProbabilityBound b = EvalCnfBound(factor, depth, budget);
+      f_bounds.push_back(b);
+      lower = std::max(lower, b.Min());
+      sum_max += b.Max();
+      const SegmentSet* smallest = &factor[0];
+      for (size_t i = 1; i < factor.size(); ++i) {
+        if (factor[i].size() < smallest->size()) {
+          smallest = &factor[i];
+        }
+      }
+      f_superset_clauses.push_back(smallest);
+    }
+    double upper = std::min(1.0, sum_max);
+
+    // Since F_r <= C_r and F_s <= C_s:
+    //   P(F_r OR F_s) >= P(F_r) + P(F_s) - upper(C_r AND C_s).
+    if (num_factors <= 6 && lower < upper) {
+      for (size_t r = 0; r < num_factors && lower < upper; ++r) {
+        if (f_bounds[r].Min() <= 0.0) continue;
+        for (size_t s = r + 1; s < num_factors && lower < upper; ++s) {
+          if (f_bounds[s].Min() <= 0.0) continue;
+          std::optional<ProbabilityBound> br =
+              ((*factors)[r].size() == 1) ? std::make_optional(f_bounds[r])
+                                          : std::nullopt;
+          std::optional<ProbabilityBound> bs =
+              ((*factors)[s].size() == 1) ? std::make_optional(f_bounds[s])
+                                          : std::nullopt;
+          double cutoff = f_bounds[r].Min() + f_bounds[s].Min() - lower;
+          if (cutoff <= 0.0) continue;
+          double p_rs_upper = PairUpperBound(*f_superset_clauses[r],
+                                             *f_superset_clauses[s], br, bs,
+                                             std::nullopt, cutoff);
+          lower = std::max(lower,
+                           f_bounds[r].Min() + f_bounds[s].Min() - p_rs_upper);
+        }
+      }
+    }
+
+    // Clamp upper against original clauses C_i (captures positive correlation
+    // across factors).
+    if (upper > lower) {
+      if (clauses.size() <= 4) {
+        for (const SegmentSet& c : clauses) {
+          upper = std::min(upper, EvalClause(c).Max());
+        }
+      } else {
+        size_t min_idx = 0;
+        for (size_t i = 1; i < clauses.size(); ++i) {
+          if (clauses[i].size() < clauses[min_idx].size()) {
+            min_idx = i;
+          }
+        }
+        upper = std::min(upper, EvalClause(clauses[min_idx]).Max());
+      }
+    }
+    upper = std::clamp(upper, 0.0, 1.0);
+    lower = std::clamp(lower, 0.0, upper);
+    return ProbabilityBound(lower, upper);
+  }
+
+  // 4. Exact monotone Shannon split on a shared twin-group W:
+  //    Phi == (W AND when_true) OR when_false.
+  if (depth < kMaxShannonDepth && budget > 0) {
+    if (auto split = TryShannonSplit(clauses); split.has_value()) {
+      --budget;
+      std::vector<SegmentSet> branch1;
+      branch1.reserve(1 + split->when_true.size());
+      branch1.push_back(split->split_group);
+      branch1.insert(branch1.end(), split->when_true.begin(),
+                     split->when_true.end());
+
+      ProbabilityBound b1 = EvalCnfBound(branch1, depth + 1, budget);
+      ProbabilityBound b0 = EvalCnfBound(split->when_false, depth + 1, budget);
+      double lower = std::max(b1.Min(), b0.Min());
+      double upper = std::min(1.0, b1.Max() + b0.Max());
+
+      // Since (W AND when_true) <= W and when_false <= C_false:
+      //   P(Phi) >= P(branch1) + P(when_false) - upper(W AND C_false).
+      if (b1.Min() > 0.0 && b0.Min() > 0.0 && lower < upper &&
+          !split->when_false.empty()) {
+        const SegmentSet* smallest_false = &split->when_false[0];
+        for (size_t i = 1; i < split->when_false.size(); ++i) {
+          if (split->when_false[i].size() < smallest_false->size()) {
+            smallest_false = &split->when_false[i];
+          }
+        }
+        double cutoff = b1.Min() + b0.Min() - lower;
+        if (cutoff > 0.0) {
+          double overlap_upper = PairUpperBound(
+              split->split_group, *smallest_false, std::nullopt, std::nullopt,
+              std::nullopt, cutoff);
+          lower = std::max(lower, b1.Min() + b0.Min() - overlap_upper);
+        }
+      }
+
+      if (upper > lower) {
+        if (clauses.size() <= 4) {
+          for (const SegmentSet& c : clauses) {
+            upper = std::min(upper, EvalClause(c).Max());
+          }
+        } else {
+          size_t min_idx = 0;
+          for (size_t i = 1; i < clauses.size(); ++i) {
+            if (clauses[i].size() < clauses[min_idx].size()) {
+              min_idx = i;
+            }
+          }
+          upper = std::min(upper, EvalClause(clauses[min_idx]).Max());
+        }
+      }
+      upper = std::clamp(upper, 0.0, 1.0);
+      lower = std::clamp(lower, 0.0, upper);
+      return ProbabilityBound(lower, upper);
+    }
+  }
+
+  return EvalLeafConjunction(clauses);
+}
+
+StatusOr<ProbabilityBound>
+BigramSegmentProbabilityCalculator::ComputeConjunctiveClauseProbability(
+    Span<const SegmentSet> clauses) const {
+  if (clauses.empty()) {
+    return ProbabilityBound(1.0, 1.0);
+  }
+  for (const SegmentSet& c : clauses) {
+    if (c.empty()) {
+      return absl::InternalError("Unexpected empty disjunctive group.");
+    }
+  }
+  if (clauses.size() == 1) {
+    return EvalClause(clauses[0]);
+  }
+  int budget = kMaxShannonSplits;
+  return EvalCnfBound(clauses, /*depth=*/0, budget, /*needs_simplify=*/true);
 }
 
 ProbabilityBound BigramProbabilityCalculator::ComputeConjunctiveProbability(

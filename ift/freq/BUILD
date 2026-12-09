@@ -17,11 +17,13 @@ cc_library(
     name = "freq",
     srcs = [
         "bigram_probability_calculator.cc",
+        "cnf_decomposition.cc",
         "unicode_frequencies.cc",
         "unigram_probability_calculator.cc",
     ],
     hdrs = [
         "bigram_probability_calculator.h",
+        "cnf_decomposition.h",
         "probability_calculator.h",
         "segment_probability_cache.h",
         "unicode_frequencies.h",
@@ -47,6 +49,19 @@ cc_library(
 )
 
 cc_test(
+    name = "cnf_decomposition_test",
+    srcs = ["cnf_decomposition_test.cc"],
+    deps = [
+        ":freq",
+        "//ift/common",
+        "//ift/encoder:common",
+        "@abseil-cpp//absl/types:span",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+    ],
+)
+
+cc_test(
     name = "unicode_frequencies_test",
     srcs = ["unicode_frequencies_test.cc"],
     deps = [
@@ -66,6 +81,7 @@ cc_test(
         "//ift/common",
         "//ift/encoder:common",
         "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/types:span",
         "@googletest//:gtest",
         "@googletest//:gtest_main",
     ],
@@ -80,6 +96,7 @@ cc_test(
         "//ift/common",
         "//ift/encoder:common",
         "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/types:span",
         "@googletest//:gtest",
         "@googletest//:gtest_main",
     ],
